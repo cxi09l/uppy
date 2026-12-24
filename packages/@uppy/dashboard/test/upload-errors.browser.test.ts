@@ -21,10 +21,12 @@ function setup({
   outcomes,
   progressBeforeFailure = false,
   hideRetryButton = false,
+  uploadError = new Error('Synthetic failure'),
 }: {
   outcomes: Record<string, Outcome>
   progressBeforeFailure?: boolean
   hideRetryButton?: boolean
+  uploadError?: Error
 }) {
   document.body.innerHTML = '<div id="uppy"></div>'
   const instance = new Uppy().use(Dashboard, {
@@ -50,7 +52,7 @@ function setup({
               bytesTotal: file.size,
             })
           }
-          instance.emit('upload-error', file, new Error('Synthetic failure'))
+          instance.emit('upload-error', file, uploadError)
           return
         }
         instance.emit('upload-success', file, { status: 200, body: {} })
@@ -89,6 +91,79 @@ test('Remove works after a single upload fails on mobile', async ({
 
   await page.getByRole('button', { name: 'Remove file a.txt' }).click()
   expect(instance.getFiles()).toHaveLength(0)
+})
+
+test('shows Done only after the last failed file is removed', async () => {
+  const instance = setup({
+    outcomes: { 'a.txt': 'succeed', 'b.txt': 'fail', 'c.txt': 'fail' },
+  })
+  await instance.upload()
+
+  const done = page.getByRole('button', { name: 'Done', exact: true })
+  const retry = page.getByText('Retry', { exact: true })
+
+  await page.getByRole('button', { name: 'Remove file c.txt' }).click()
+  await expect.element(retry).toBeVisible()
+  await expect.element(done).not.toBeInTheDocument()
+
+  await page.getByRole('button', { name: 'Remove file b.txt' }).click()
+  await expect.poll(title).toBe('Upload complete')
+  await expect.element(done).toBeVisible()
+  await expect.element(retry).not.toBeInTheDocument()
+  expect(instance.getFiles().map((file) => file.name)).toEqual(['a.txt'])
+
+  await done.click()
+  expect(instance.getFiles()).toHaveLength(0)
+})
+
+test('keeps a batch error after a failed file is removed', async () => {
+  const instance = setup({ outcomes: { 'a.txt': 'succeed', 'b.txt': 'fail' } })
+  instance.addUploader(() => {
+    // Even identical messages can be for different errors.
+    throw new Error('Synthetic failure')
+  })
+  await expect(instance.upload()).rejects.toThrow('Synthetic failure')
+
+  await page.getByRole('button', { name: 'Remove file b.txt' }).click()
+  await expect.poll(title).toBe('Upload complete')
+  expect(instance.getState().error).toBe('Synthetic failure')
+  await expect
+    .element(page.getByTitle('Upload failed', { exact: true }))
+    .toBeVisible()
+  await expect
+    .element(page.getByRole('button', { name: 'Done', exact: true }))
+    .not.toBeInTheDocument()
+})
+
+test('shows Done after removing a failed file whose error has no message', async () => {
+  const instance = setup({
+    outcomes: { 'a.txt': 'succeed', 'b.txt': 'fail' },
+    uploadError: new Error(),
+  })
+  await instance.upload()
+
+  await page.getByRole('button', { name: 'Remove file b.txt' }).click()
+  await expect.element(page.getByRole('button', { name: 'Done' })).toBeVisible()
+})
+
+test('does not carry file provenance into a later batch error using the same object', async () => {
+  const error = new Error()
+  const instance = setup({
+    outcomes: { 'a.txt': 'succeed', 'b.txt': 'fail' },
+    uploadError: error,
+  })
+  instance.addUploader(() => {
+    throw error
+  })
+  await expect(instance.upload()).rejects.toBe(error)
+
+  await page.getByRole('button', { name: 'Remove file b.txt' }).click()
+  await expect.poll(title).toBe('Upload complete')
+  expect(instance.getState().error).toBe('Unknown error')
+  await expect.element(page.getByTitle('Upload failed')).toBeVisible()
+  await expect
+    .element(page.getByRole('button', { name: 'Done' }))
+    .not.toBeInTheDocument()
 })
 
 test('heading shows "Error" when all uploads fail', async () => {
