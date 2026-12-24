@@ -476,6 +476,8 @@ export class Uppy<
 
   #storeUnsubscribe
 
+  #errorFileID: string | undefined
+
   #emitter = createEmitter()
 
   #preProcessors: Set<Processor> = new Set()
@@ -634,6 +636,16 @@ export class Uppy<
    * Updates state with a patch
    */
   setState(patch?: Partial<State<M, B>>): void {
+    this.#setState(patch)
+  }
+
+  #setState(
+    patch: Partial<State<M, B>> | undefined,
+    errorFileID?: string,
+  ): void {
+    if (patch && 'error' in patch) {
+      this.#errorFileID = errorFileID
+    }
     this.store.setState(patch)
   }
 
@@ -1431,6 +1443,16 @@ export class Uppy<
       files: updatedFiles,
     }
 
+    let errorFileID: string | undefined
+    // Only replace an error if it belonged to one of the removed files.
+    if (this.#errorFileID && removedFiles[this.#errorFileID]) {
+      const [remainingFailedID] = this.#getFilesToRetry(updatedFiles)
+      errorFileID = remainingFailedID
+      stateUpdate.error = remainingFailedID
+        ? (updatedFiles[remainingFailedID].error ?? null)
+        : null
+    }
+
     // If all files were removed - allow new uploads,
     // and clear recoveredState
     if (Object.keys(updatedFiles).length === 0) {
@@ -1439,7 +1461,7 @@ export class Uppy<
       stateUpdate.recoveredState = null
     }
 
-    this.setState(stateUpdate)
+    this.#setState(stateUpdate, errorFileID)
     this.#updateTotalProgressThrottled()
 
     const removedFileIDs = Object.keys(removedFiles)
@@ -1519,8 +1541,7 @@ export class Uppy<
     this.emit('resume-all')
   }
 
-  #getFilesToRetry() {
-    const { files } = this.getState()
+  #getFilesToRetry(files = this.getState().files) {
     return Object.keys(files).filter((fileId) => {
       const file = files[fileId]
       // Only retry files that have errors AND don't have missing required metadata
@@ -1799,6 +1820,8 @@ export class Uppy<
    * `error`, `file-removed`, `upload-progress`
    */
   #addListeners(): void {
+    const displayErrorFileIDs = new WeakMap<object, string>()
+
     // Type inference only works for inline functions so we have to type it again
     const errorHandler: UppyEventMap<M, B>['error'] = (
       error,
@@ -1810,7 +1833,9 @@ export class Uppy<
         errorMsg += ` ${error.details}`
       }
 
-      this.setState({ error: errorMsg })
+      const displayErrorFileID = displayErrorFileIDs.get(error)
+      displayErrorFileIDs.delete(error)
+      this.#setState({ error: errorMsg }, file?.id ?? displayErrorFileID)
 
       if (file != null && file.id in this.getState().files) {
         this.setFileState(file.id, {
@@ -1825,6 +1850,7 @@ export class Uppy<
     this.on('upload-error', (file, error, response) => {
       errorHandler(error, file, response)
 
+      let displayError = error
       if (typeof error === 'object' && error.message) {
         this.log(error.message, 'error')
         const newError = new Error(
@@ -1835,9 +1861,18 @@ export class Uppy<
         if (error.details) {
           newError.details += ` ${error.details}`
         }
-        this.#informAndEmit([newError])
-      } else {
-        this.#informAndEmit([error])
+        displayError = newError
+      }
+
+      // Carry file provenance through this emission only. A plugin may reuse
+      // the same Error object later for a batch failure.
+      const trackOrigin =
+        file && displayError && typeof displayError === 'object'
+      if (trackOrigin) displayErrorFileIDs.set(displayError, file.id)
+      try {
+        this.#informAndEmit([displayError])
+      } finally {
+        if (trackOrigin) displayErrorFileIDs.delete(displayError)
       }
     })
 
@@ -2484,9 +2519,12 @@ export class Uppy<
     const [stillFailedID] = this.#getFilesToRetry()
     if (stillFailedID && !error && Object.keys(currentUploads).length === 0) {
       const stillFailed = this.getFile(stillFailedID)
-      this.setState({
-        error: `${this.i18n('failedToUpload', { file: stillFailed.name ?? '' })} ${stillFailed.error}`,
-      })
+      this.#setState(
+        {
+          error: `${this.i18n('failedToUpload', { file: stillFailed.name ?? '' })} ${stillFailed.error}`,
+        },
+        stillFailedID,
+      )
     }
     if (result == null) {
       this.log(
